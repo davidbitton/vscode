@@ -26,6 +26,7 @@ import { ILogService, NullLogService } from '../../../../../../platform/log/comm
 import { INotificationService } from '../../../../../../platform/notification/common/notification.js';
 import { IAuthenticationService } from '../../../../../../workbench/services/authentication/common/authentication.js';
 import { IChatSessionsService } from '../../../../../../workbench/contrib/chat/common/chatSessionsService.js';
+import { IAgentHostGroup } from '../../../../../common/agentHostSessionsProvider.js';
 import { IAgentHostFilterService } from '../../../../../services/agentHostFilter/common/agentHostFilter.js';
 import { ISessionsProvider } from '../../../../../services/sessions/common/sessionsProvider.js';
 import { ISessionsProvidersService } from '../../../../../services/sessions/browser/sessionsProvidersService.js';
@@ -61,6 +62,8 @@ class StubProvider extends mock<RemoteAgentHostSessionsProvider>() {
 
 class TestCloudSandboxContribution extends CloudSandboxAgentHostContribution {
 	readonly stubProviders = new Map<string, StubProvider>();
+	/** Host groups currently declared to the filter service. Set by `createContribution`. */
+	hostGroups: readonly IAgentHostGroup[] = [];
 
 	protected override _instantiateProvider(config: IRemoteAgentHostSessionsProviderConfig): RemoteAgentHostSessionsProvider {
 		const stub = new StubProvider(config);
@@ -76,12 +79,27 @@ class StubSessionsProvidersService extends Disposable {
 	getProviders(): ISessionsProvider[] { return []; }
 }
 
+/** The single host filter entry every sandbox environment folds into. */
+const GITHUB_SANDBOX_GROUP: IAgentHostGroup = {
+	id: 'githubsandbox',
+	label: 'GitHub Sandboxes',
+	icon: Codicon.package,
+	order: 1,
+	connectable: false,
+};
+
 /**
  * Creates the contribution with a discovery result, and resolves once the constructor's eager
- * `_discoverAndSeed()` pass has committed its seeds.
+ * `_discoverAndSeed()` pass has committed its seeds. `hostGroups` holds the groups currently
+ * declared to the host filter, so tests can assert the entry's presence and its teardown.
  */
-async function createContribution(store: Pick<DisposableStore, 'add'>, sessions: readonly ICloudSandboxDiscoveredSession[]): Promise<TestCloudSandboxContribution> {
+async function createContribution(
+	store: Pick<DisposableStore, 'add'>,
+	sessions: readonly ICloudSandboxDiscoveredSession[],
+	enabled = true,
+): Promise<TestCloudSandboxContribution> {
 	const discoveryHandlers: (() => Promise<void>)[] = [];
+	const hostGroups: IAgentHostGroup[] = [];
 	const instantiationService = store.add(new TestInstantiationService());
 
 	instantiationService.stub(ICloudSandboxApiService, new class extends mock<ICloudSandboxApiService>() {
@@ -103,10 +121,19 @@ async function createContribution(store: Pick<DisposableStore, 'add'>, sessions:
 			discoveryHandlers.push(handler);
 			return toDisposable(() => { });
 		}
+		override registerHostGroup(group: IAgentHostGroup): IDisposable {
+			hostGroups.push(group);
+			return toDisposable(() => {
+				const index = hostGroups.indexOf(group);
+				if (index >= 0) {
+					hostGroups.splice(index, 1);
+				}
+			});
+		}
 	}());
 	instantiationService.stub(IConfigurationService, new TestConfigurationService({
-		[CloudSandboxEnabledSettingId]: true,
-		[RemoteAgentHostsEnabledSettingId]: true,
+		[CloudSandboxEnabledSettingId]: enabled,
+		[RemoteAgentHostsEnabledSettingId]: enabled,
 	}));
 	instantiationService.stub(IAuthenticationService, new class extends mock<IAuthenticationService>() {
 		override readonly onDidChangeSessions = Event.None;
@@ -117,6 +144,7 @@ async function createContribution(store: Pick<DisposableStore, 'add'>, sessions:
 	instantiationService.stub(ILogService, new NullLogService());
 
 	const contribution = store.add(instantiationService.createInstance(TestCloudSandboxContribution));
+	contribution.hostGroups = hostGroups;
 	// The constructor kicks off discovery eagerly; re-running the registered handler awaits it,
 	// because `_discoverAndSeed` serializes onto the in-flight pass.
 	await Promise.all(discoveryHandlers.map(handler => handler()));
@@ -187,8 +215,21 @@ suite('CloudSandboxAgentHostContribution', () => {
 		]);
 
 		assert.deepStrictEqual([...contribution.stubProviders.values()].map(p => p.config.hostGroup), [
-			{ id: 'cloudsandbox', label: 'Cloud Sandboxes', icon: Codicon.package, order: 1, connectable: false },
-			{ id: 'cloudsandbox', label: 'Cloud Sandboxes', icon: Codicon.package, order: 1, connectable: false },
+			GITHUB_SANDBOX_GROUP,
+			GITHUB_SANDBOX_GROUP,
 		]);
+	});
+
+	test('declares the host filter group even with no sandbox sessions', async () => {
+		const contribution = await createContribution(store, []);
+
+		assert.deepStrictEqual([...contribution.stubProviders.keys()], []);
+		assert.deepStrictEqual([...contribution.hostGroups], [GITHUB_SANDBOX_GROUP]);
+	});
+
+	test('declares no host filter group while the feature is disabled', async () => {
+		const contribution = await createContribution(store, [discoveredSession()], false);
+
+		assert.deepStrictEqual([...contribution.hostGroups], []);
 	});
 });
